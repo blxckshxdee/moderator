@@ -3,7 +3,7 @@ import logging #для логирования
 import os #для работы с ос
 from pathlib import Path #работа с путями у файлам и папкам
 from dotenv import load_dotenv #для загрузки данных из скрытых файлов
-from aiogram import Bot, Dispatcher, types, F #бот, диспетчер событий, типы данных, магический фильтр 
+from aiogram import Bot, Dispatcher, types #бот, диспетчер событий, типы данных
 from aiogram.filters import CommandStart, Command #фильтры для комманд
 
 BASE_DIR = Path(__file__).parent #определение путь папки файла
@@ -24,31 +24,33 @@ file_logger.addHandler(file_handler) #прикрепление настройк�
 bot = Bot(token=TOKEN)
 dp = Dispatcher() #диспетчер бота
 
-@dp.message(F.chat.type.in_({"group", "supergroup"})) #ловит соо в группах отличное от команд
-async def log_group_messages(message: types.Message): #логирование 
-    user = message.from_user
-    if user:
-        author = f"{user.full_name} (@{user.username})" if user.username else f"{user.full_name} (ID: {user.id})"
-    else:
-        author = "no author"
-    text = message.text or message.caption or "[медиа/стикер/без текста]"
-    file_logger.info(f"{author} | '{text}'")
+@dp.message.outer_middleware() #срабатывает до проверки фильтров
+async def log_group_messages(handler, event: types.Message, data):
+    if event.chat.type in {"group", "supergroup"}: 
+        user = event.from_user #получает отправителя соо
 
-    member = await bot.get_chat_member(message.chat.id, user.id)
-    if member.status in {"administrator", "creator"}:
-        return
+        if user:
+            author = f"{user.full_name} (@{user.username})" if user.username else f"{user.full_name} (ID: {user.id})"
+        else:
+            author = "no author"
 
-@dp.message(CommandStart()) #сработает только если написать /start
+        text = event.text or event.caption or "[медиа/стикер/без текста]" #получает текст соо
+        file_logger.info(f"{author} | '{text}'") #запись соо в лог
+
+    return await handler(event, data) #передача соо дальше на обработку
+
+
+@dp.message(CommandStart()) #/start
 async def cmd_start(message: types.Message): 
     await message.answer("На месте")
 
-@dp.message(Command("help")) #сработает только если написать /help
+@dp.message(Command("help")) #/help
 async def cmd_help(message: types.Message):
     await message.answer("Я записываю все сообщения из группы")
 
-async def main(): 
+async def main(): #обновление главной функции 
     print("Запущен")
-    await dp.start_polling(bot) 
+    await dp.start_polling(bot) #опрос тг на новые соо
 
 if __name__ == "__main__": 
     asyncio.run(main())
