@@ -12,6 +12,8 @@ from urllib.parse import urlparse #для разбора url адрессов
 from aiogram import Bot, Dispatcher, types, F #бот, диспетчер событий, типы данных, магический фильтр 
 from aiogram.filters import CommandStart, Command, BaseFilter #фильтры для комманд и класс для создания фильтров
 from aiogram.types import ChatPermissions, BotCommand, BotCommandScopeDefault, BotCommandScopeAllChatAdministrators #описывает права пользователя
+from aiogram.utils.token import TokenValidationError #ошибка формата токена
+from aiogram.exceptions import TelegramUnauthorizedError #ошибка авторизации бота
 
 import config 
 
@@ -65,7 +67,11 @@ file_handler_adm = logging.FileHandler(log_path_adm, encoding="utf-8") #созд
 file_handler_adm.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt = "%H:%M:%S %d.%m.%Y")) #создание формата строки 
 file_logger_adm.addHandler(file_handler_adm) #прикрепление настройки файла к логгеру
 
-bot = Bot(token=TOKEN)
+try:
+    bot = Bot(token=TOKEN) #создание бота
+except TokenValidationError:
+    show_error("Неверный формат токена. Проверьте файл .env")
+
 dp = Dispatcher() #диспетчер бота
 
 user_message_time = defaultdict(list) #словарь для отслеживания флуда
@@ -140,37 +146,36 @@ async def cmd_warn(message: types.Message):
         return
 
     args = (message.text or "").split() #разделение соо для нахождения числа 
-
     try:
         num = int(args[1]) if len(args) > 1 else 1 #получение количества варнов
     except ValueError: #если вместо числа текст
         await message.reply("Укажите количество предупреждений числом")
         return
-
     target = message.reply_to_message.from_user #записывает юзера, кому выдают warn
+    key = (message.chat.id, target.id) #id группы и юзера которому выдаем наказание
     admin = message.from_user #записывает кто отправил warn
 
     if target.id == bot.id:
         await message.reply("У бота неуязвимость")
         return
     
-    if num > config.max_warnings:
-            await message.reply("Можно выдать максимум 3 warn'а")
+    if num > config.max_warnings-1:
+            await message.reply(f"Можно выдать максимум {config.max_warnings-1} warn'а")
             return
     elif num <= 0:
             await message.reply("Нельзя выдать 0 или отрицательное число warn'ов")
             return
 
-    if config.max_warnings - user_warnings[target.id] < num:
-        await message.reply(f"Нельзя выдать больше максимума warn'ов\nУ {target.full_name} {user_warnings[target.id]}/{config.max_warnings} пред.")
+    if config.max_warnings - user_warnings[key] < num:
+        await message.reply(f"Нельзя выдать больше максимума warn'ов\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
         return
     
-    user_warnings[target.id] += num
-    warns = user_warnings[target.id] 
+    user_warnings[key] += num
+    warns = user_warnings[key] 
 
     if warns >= config.max_warnings: 
         await mute_user(message.chat.id, target.id, config.warn_mute_time) #отправление юзера в мут
-        user_warnings[target.id] = 0 #обнуление варнов
+        user_warnings[key] = 0 #обнуление варнов
         await message.answer(f"{admin.full_name} выдал пользователю {target.full_name} {warns}/{config.max_warnings} предупреждений \nОтправлен в мут на {config.warn_mute_time} мин.") #соо в чат
         file_logger_adm.info(f"{admin.full_name} (@{admin.username}) выдал {target.full_name} (@{target.username}) {num} предупреждений {warns}/{config.max_warnings} и заглушил на {config.warn_mute_time}") #запись в админский лог
 
@@ -185,29 +190,28 @@ async def cmd_unwarn(message: types.Message):
         return
     
     args = (message.text or "").split() #разделение соо для нахождения числа 
-
     try:
-        num = int(args[1]) if len(args) > 1 else 1 #снимает написанное количество warnов если нашел, либо 1
+        num = int(args[1]) if len(args) > 1 else 1 #получение количества варнов
     except ValueError: #если вместо числа текст
         await message.reply("Укажите количество предупреждений числом")
         return
-    
     target = message.reply_to_message.from_user #записывает юзера, кому снимают warn 
+    key = (message.chat.id, target.id) 
     admin = message.from_user #записывает кто снял warn
 
-    if num > 2:
-        await message.reply("Можно снять максимум 2 warn'а")
+    if num > config.max_warnings-1:
+        await message.reply(f"Можно снять максимум {config.max_warnings-1} warn'а")
         return
     elif num <= 0:
         await message.reply("Нельзя снять 0 или отрицательное число warn'ов")
         return
 
-    if user_warnings[target.id] < num:
-        await message.reply(f"Нельзя снять больше, чем имеет пользователь\nУ {target.full_name} {user_warnings[target.id]}/{config.max_warnings} пред.")
+    if user_warnings[key] < num:
+        await message.reply(f"Нельзя снять больше, чем имеет пользователь\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
         return
     
-    user_warnings[target.id] = user_warnings[target.id] - num #вычитаение варнов
-    warns = user_warnings[target.id] 
+    user_warnings[key] = user_warnings[key] - num #вычитаение варнов
+    warns = user_warnings[key]
     await message.answer(f"{admin.full_name} снял {target.full_name} {num} пред. \n{target.full_name} имеет {warns}/{config.max_warnings} предупреждений") #соо в чат
     file_logger_adm.info(f"{admin.full_name} (@{admin.username}) снял {target.full_name} (@{target.username}) {num} пред. | {warns}/{config.max_warnings}") #запись в админский лог
 
@@ -217,24 +221,23 @@ async def cmd_mute(message: types.Message):
         await message.reply("Ответьте этой командой на сообщение нарушителя")
         return 
 
-    args = (message.text or "").split() #разделение соо на части
-
+    args = (message.text or "").split() #разделение соо для нахождения числа 
     try:
-        min = int(args[1]) if len(args) > 1 else config.flood_mute_time #получение времени мута
+        mins = int(args[1]) if len(args) > 1 else config.flood_mute_time #получение времени мута
     except ValueError:
         await message.reply("Укажите время мута числом")
         return
 
-    if min <= 0 or min > 527040: #проверка допустимого времени мута
-        await message.reply("Укажите время мута от 1 минуты")
+    if mins <= 0 or mins > 527040: #проверка допустимого времени мута
+        await message.reply("Укажите время мута от 1 до 527040 минут")
         return
-
+    
     admin = message.from_user 
     target = message.reply_to_message.from_user
     
-    await mute_user(message.chat.id, target.id, min)
-    await message.answer(f"Пользователь {target.full_name} заглушен на {min} мин.")
-    file_logger_adm.info(f"{admin.full_name} (@{admin.username}) заглушил {target.full_name} (@{target.username}) на {min} мин.")
+    await mute_user(message.chat.id, target.id, mins)
+    await message.answer(f"Пользователь {target.full_name} заглушен на {mins} мин.")
+    file_logger_adm.info(f"{admin.full_name} (@{admin.username}) заглушил {target.full_name} (@{target.username}) на {mins} мин.")
 
 @dp.message(Command("unmute"), IsGroupAdmin()) #/unmute
 async def cmd_unmute(message: types.Message):
@@ -243,10 +246,11 @@ async def cmd_unmute(message: types.Message):
         return
     
     target = message.reply_to_message.from_user
+    key = (message.chat.id, target.id) 
     admin = message.from_user
 
-    if user_warnings[target.id] >= config.max_warnings:
-        user_warnings[target.id] = 0
+    if user_warnings[key] >= config.max_warnings:
+        user_warnings[key] = 0
     
     await unmute_user(message.chat.id, target.id)
     await message.answer(f"Пользователь {target.full_name} размучен")      
@@ -274,14 +278,21 @@ async def moderate_group_messages(message: types.Message): #модерация �
     if not user: #если не удалось получить юзера
         return
 
+    key = (message.chat.id, user.id) #уникальная пара из id группы и юзера
+
     text = message.text or message.caption or "" #получение текста соо
 
-    now = time.time()
-    user_message_time[user.id] = [t for t in user_message_time[user.id] if now - t <= config.flood_time_window] #разница с временем меньше или равна окну антифлуда
-    user_message_time[user.id].append(now) #добавление в список время соо
+    member = await bot.get_chat_member(message.chat.id, user.id) #получение статуса юзера
 
-    if len(user_message_time[user.id]) > config.flood_max_messages: #сравнение списка с конфигом
-        user_message_time[user.id].clear() #чистит список
+    if member.status in {"administrator", "creator"}: #если админ или создатель
+        return #пропускает модерацию
+
+    now = time.time()
+    user_message_time[key] = [t for t in user_message_time[key] if now - t <= config.flood_time_window] #разница с временем меньше или равна окну антифлуда
+    user_message_time[key].append(now) #добавление в список время соо
+
+    if len(user_message_time[key]) > config.flood_max_messages: #сравнение списка с конфигом
+        user_message_time[key].clear() #чистит список
         await mute_user(message.chat.id, user.id, config.flood_mute_time) 
         await message.answer(f"{user.full_name} слишком много сообщений. Мут на {config.flood_mute_time} мин.")
         file_logger_adm.info(f"{user.full_name} (@{user.username}) заглушен за спам на {config.flood_mute_time} мин.")
@@ -290,11 +301,11 @@ async def moderate_group_messages(message: types.Message): #модерация �
     lower_text = text.lower()
     if any(word in lower_text for word in sw): #проверяет слова на запретные из переменной
         await message.delete() #удаляет соо
-        user_warnings[user.id] += 1
-        warns = user_warnings[user.id] #сохраняет текущее число warnов 
+        user_warnings[key] += 1
+        warns = user_warnings[key] #сохраняет текущее число warnов 
         if warns >= config.max_warnings:
             await mute_user(message.chat.id, user.id, config.warn_mute_time)
-            user_warnings[user.id] = 0
+            user_warnings[key] = 0
             await message.answer(f"{user.full_name}, запрещенные слова. \nЛимит предупреждений исчерпан, мут на {config.warn_mute_time} мин.")
             file_logger_adm.info(f"Бот выдал {user.full_name} мут за запрещенные слова на {config.warn_mute_time}")
         else:
@@ -309,16 +320,17 @@ async def moderate_group_messages(message: types.Message): #модерация �
 
 async def set_commands():
     user_commands = [
+        BotCommand(command="start", description="Запустить бота"),
         BotCommand(command="help", description="Покажу что могу")
     ]
     await bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
     admin_commands = [
         BotCommand(command="start", description="Запустить бота"),
         BotCommand(command="help", description="Покажу что умею"),
-        BotCommand(command="warn", description="/warn число (ответом на соо)"),
-        BotCommand(command="unwarn", description="/unwarn число (ответом на соо)"),
-        BotCommand(command="mute", description="/mute время (ответом на соо)"),
-        BotCommand(command="unmute", description="/unmute (ответом на соо)")
+        BotCommand(command="warn", description="число (ответом на соо)"),
+        BotCommand(command="unwarn", description="число (ответом на соо)"),
+        BotCommand(command="mute", description="время (ответом на соо)"),
+        BotCommand(command="unmute", description="(ответом на соо)")
     ]
     await bot.set_my_commands(admin_commands, scope=BotCommandScopeAllChatAdministrators())
     
@@ -327,5 +339,10 @@ async def main(): #обновление главной функции
     print("Запущен")
     await dp.start_polling(bot) #опрос тг на новые соо
 
-if __name__ == "__main__": 
-    asyncio.run(main())
+if __name__ == "__main__":
+    try:
+        asyncio.run(main()) #запуск главной функции
+    except TelegramUnauthorizedError:
+        show_error("Токен недействителен. Получите актуальный токен у BotFather")
+    except KeyboardInterrupt:
+        print("[INFO] Бот остановлен")

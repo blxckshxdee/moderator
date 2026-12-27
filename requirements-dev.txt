@@ -1,0 +1,4 @@
+-r requirements.txt
+pybind11==3.1.0
+pytest==9.2.0
+pyinstaller==6.22.3
