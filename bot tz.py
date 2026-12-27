@@ -15,19 +15,33 @@ from aiogram.types import ChatPermissions, BotCommand, BotCommandScopeDefault, B
 
 import config 
 
+def show_error(text: str): #функция вывода ошибок в консоль
+    print(f"[ОШИБКА] {text}") #вывод текста ошибки
+    input("Нажмите Enter для выхода...") #ожидание нажатия Enter
+    sys.exit(1) #завершение программы с ошибкой
+
 if getattr(sys, "frozen", False): #если запустили собранного бота
     BASE_DIR = Path(sys.executable).parent #папка с Moderator.exe
 else:
     BASE_DIR = Path(__file__).parent #папка с файлом бота при запуске через питон
 
-load_dotenv(dotenv_path=BASE_DIR / ".env") #ищет .env файл 
+env_path = BASE_DIR / ".env" #путь к файлу с токеном
 
-TOKEN = os.getenv("bot_token")
+if not env_path.exists(): #проверка наличия файла
+    show_error("Не найден файл .env рядом с ботом")
 
-if not TOKEN:
-    raise ValueError("Не найден токен в файле")
+print("[OK] Файл .env найден")
 
-sw_path = BASE_DIR / "sw.txt" #поиск файла с запретными словами
+load_dotenv(dotenv_path=env_path) #загрузка данных из .env
+
+TOKEN = os.getenv("bot_token", "").strip() #получение токена и удаление лишних пробелов
+
+if not TOKEN: #если токен не указан
+    show_error("Не найден токен бота. Заполните bot_token в файле .env")
+
+print("[OK] Токен загружен")
+
+sw_path = BASE_DIR / "stopwords.txt" #поиск файла с запретными словами
 if not sw_path.exists():
     sw_path.write_text("", encoding="utf-8") #создает если такого нет
 
