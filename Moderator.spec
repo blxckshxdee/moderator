@@ -39,7 +39,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    contents_directory='.',
+    contents_directory='libs', #папка для библиотек рядом с exe
 )
 coll = COLLECT(
     exe,

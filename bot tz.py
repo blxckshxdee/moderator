@@ -1,12 +1,16 @@
 import asyncio #для обработки множества соо одновременно без лагов 
 import logging #для логирования
 import os #для работы с ос
+import sys #для получения пути к запущенному exe
 from pathlib import Path #работа с путями у файлам и папкам
 from dotenv import load_dotenv #для загрузки данных из скрытых файлов
 from aiogram import Bot, Dispatcher, types #бот, диспетчер событий, типы данных
 from aiogram.filters import CommandStart, Command #фильтры для комманд
 
-BASE_DIR = Path(__file__).parent #определение путь папки файла
+if getattr(sys, "frozen", False): #если запустили собранного бота
+    BASE_DIR = Path(sys.executable).parent #папка с Moderator.exe
+else:
+    BASE_DIR = Path(__file__).parent #папка с файлом бота при запуске через питон
 load_dotenv(dotenv_path=BASE_DIR / ".env") #ищет .env файл
 
 TOKEN = os.getenv("bot_token")
@@ -16,7 +20,7 @@ if not TOKEN:
 
 file_logger = logging.getLogger("groupmessage") #создание объекта логгера
 file_logger.setLevel(logging.INFO) #ставится уровень инфо
-log_path = Path(__file__).parent / "message.log" #указывает файл для логов
+log_path = BASE_DIR / "message.log" #указывает файл для логов
 file_handler = logging.FileHandler(log_path, encoding="utf-8") #создание обработчика
 file_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt = "%H:%M:%S %d.%m.%Y")) #создание формата строки 
 file_logger.addHandler(file_handler) #прикрепление настройки файла к логгеру
@@ -43,6 +47,8 @@ async def log_group_messages(handler, event: types.Message, data):
 @dp.message(CommandStart()) #/start
 async def cmd_start(message: types.Message): 
     await message.answer("На месте")
+
+    
 
 @dp.message(Command("help")) #/help
 async def cmd_help(message: types.Message):
