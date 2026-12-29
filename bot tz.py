@@ -76,6 +76,9 @@ dp = Dispatcher() #диспетчер бота
 
 user_message_time = defaultdict(list) #словарь для отслеживания флуда
 user_warnings = defaultdict(int) #словарь для варнов
+admin_groups = defaultdict(set) #группы в которых юзер писал как админ
+started_admins = set() #админы которые нажали /start в личке
+
 class IsGroupAdmin(BaseFilter): #фильтр для проверки пользователя на админа или создателя
     async def __call__(self, message: types.Message) -> bool:
         if message.chat.type not in {"group", "supergroup"}: #проверка что соо написано в группе, а не в личке
@@ -102,13 +105,44 @@ async def mute_user(chat_id: int, user_id: int, minutes: int): #функция �
         until_date=until_date
     )
 
-@dp.message(CommandStart(), F.chat.type.in_({"group", "supergroup"})) #/start в группах
-async def cmd_start(message: types.Message):
-    await message.answer("На месте")
+async def can_answer_private(user_id: int) -> bool: #проверка прав админа для ответа в личке
+    for chat_id in list(admin_groups.get(user_id, ())):
+        if await is_admin(chat_id, user_id):
+            return True
+    return False
 
-@dp.message(Command("help"), F.chat.type.in_({"group", "supergroup"})) #/help в группах
+@dp.message(CommandStart()) #/start
+async def cmd_start(message: types.Message):
+    if message.chat.type in {"group", "supergroup"}: #если команду написали в группе
+        await message.answer("На месте")
+        return
+
+    if message.chat.type == "private" and await can_answer_private(message.from_user.id):
+        started_admins.add(message.from_user.id) #админ сам запустил бота в личке
+        await message.answer("Я бот для логирования и модерирования чатов. Напиши /help, и я расскажу, что умею.")
+
+@dp.message(Command("help")) #/help
 async def cmd_help(message: types.Message):
-    await message.answer("Я модерирую соо. Команды админа в ответ на соо участника — /warn, /unwarn, /mute и /unmute")
+    if message.chat.type == "private":
+        user_id = message.from_user.id
+        if user_id not in started_admins or not await can_answer_private(user_id):
+            return
+    elif message.chat.type not in {"group", "supergroup"}:
+        return
+
+    await message.answer(
+        "Я модерирую и логирую сообщения в группах. Проверяю стоп-слова, ссылки и флуд.\n\n"
+        "/start — запустить или проверить бота\n"
+        "/help — покажу, что умею\n\n"
+        "<b>Админские команды</b>\n"
+        "Отправляй команду в ответ на сообщение участника.\n\n"
+        "/warn — выдать предупреждение\n"
+        "/unwarn — снять предупреждение\n"
+        "/mute 5 — заглушить участника на 5 минут. Вместо 5 укажи своё время в минутах\n"
+        "/unmute — снять ограничение\n\n"
+        f"При {config.max_warnings} предупреждениях бот выдаёт мут на {config.warn_mute_time} мин.",
+        parse_mode="HTML"
+    )
 
 async def unmute_user(chat_id: int, user_id: int): #функция анмута
     permissions = ChatPermissions( #создание паката, где все разрешено
@@ -341,6 +375,8 @@ async def moderate_group_messages(message: types.Message): #модерация �
     member = await bot.get_chat_member(message.chat.id, user.id) #получение статуса юзера
 
     if member.status in {"administrator", "creator"}: #если админ или создатель
+        if not message.sender_chat and not user.is_bot:
+            admin_groups[user.id].add(message.chat.id) #запоминаем группу для проверки прав в личке
         return #пропускает модерацию
 
     now = time.time()
