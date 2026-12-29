@@ -1,21 +1,21 @@
-import asyncio #для обработки множества соо одновременно без лагов 
+import asyncio #для обработки множества соо одновременно без лагов
 import logging #для логирования
 import os #для работы с ос
-import re #для поиска ссылок 
+import re #для поиска ссылок
 import sys #для получения пути к запущенному exe
 import time #работа со временем
-from collections import defaultdict #словарь для создания значения по умолчанию
-from datetime import datetime, timedelta #работа с датами и интервалами времени
+from collections import defaultdict #словарь со значением по умолчанию
 from pathlib import Path #работа с путями у файлам и папкам
 from dotenv import load_dotenv #для загрузки данных из скрытых файлов
 from urllib.parse import urlparse #для разбора url адрессов
-from aiogram import Bot, Dispatcher, types, F #бот, диспетчер событий, типы данных, магический фильтр 
+from aiogram import Bot, Dispatcher, types, F #бот, диспетчер событий, типы данных, магический фильтр
 from aiogram.filters import CommandStart, Command, BaseFilter #фильтры для комманд и класс для создания фильтров
 from aiogram.types import ChatPermissions, BotCommand, BotCommandScopeDefault, BotCommandScopeAllChatAdministrators #описывает права пользователя
 from aiogram.utils.token import TokenValidationError #ошибка формата токена
 from aiogram.exceptions import TelegramUnauthorizedError #ошибка авторизации бота
+from aiogram.exceptions import TelegramAPIError #ошибки запросов к тг
 
-import config 
+import config
 
 def show_error(text: str): #функция вывода ошибок в консоль
     print(f"[ОШИБКА] {text}") #вывод текста ошибки
@@ -47,24 +47,24 @@ sw_path = BASE_DIR / "stopwords.txt" #поиск файла с запретны�
 if not sw_path.exists():
     sw_path.write_text("", encoding="utf-8") #создает если такого нет
 
-def load_sw() -> set[str]: #функция запретных слов 
+def load_sw() -> set[str]: #функция запретных слов
     lines = sw_path.read_text(encoding="utf-8").splitlines() #разбивает по строкам
     return {line.strip().lower() for line in lines if line.strip()} #возвращает множество слов, игнорируя пустые строки
 
-sw = load_sw() #загрузка слов в переменную 
+sw = load_sw() #загрузка слов в переменную
 
 file_logger = logging.getLogger("groupmessage") #создание объекта логгера
 file_logger.setLevel(logging.INFO) #ставится уровень инфо
 log_path = BASE_DIR / "message.log" #путь к логам соо
 file_handler = logging.FileHandler(log_path, encoding="utf-8") #создание обработчика
-file_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt = "%H:%M:%S %d.%m.%Y")) #создание формата строки 
+file_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt = "%H:%M:%S %d.%m.%Y")) #создание формата строки
 file_logger.addHandler(file_handler) #прикрепление настройки файла к логгеру
 
 file_logger_adm = logging.getLogger("adminlogs") #создание объекта логгера
 file_logger_adm.setLevel(logging.INFO) #ставится уровень инфо
 log_path_adm = BASE_DIR / "admin.log" #путь к логам админов
 file_handler_adm = logging.FileHandler(log_path_adm, encoding="utf-8") #создание обработчика
-file_handler_adm.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt = "%H:%M:%S %d.%m.%Y")) #создание формата строки 
+file_handler_adm.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt = "%H:%M:%S %d.%m.%Y")) #создание формата строки
 file_logger_adm.addHandler(file_handler_adm) #прикрепление настройки файла к логгеру
 
 try:
@@ -76,31 +76,73 @@ dp = Dispatcher() #диспетчер бота
 
 user_message_time = defaultdict(list) #словарь для отслеживания флуда
 user_warnings = defaultdict(int) #словарь для варнов
+admin_groups = defaultdict(set) #группы в которых юзер писал как админ
+started_admins = set() #админы которые нажали /start в личке
 
 class IsGroupAdmin(BaseFilter): #фильтр для проверки пользователя на админа или создателя
-    async def __call__(self, message: types.Message) -> bool: 
+    async def __call__(self, message: types.Message) -> bool:
         if message.chat.type not in {"group", "supergroup"}: #проверка что соо написано в группе, а не в личке
             return False
-        member = await bot.get_chat_member(message.chat.id, message.from_user.id) #запрос статуса пользователя
-        return member.status in {"administrator", "creator"} #возвращает статус пользователя
+        if not message.from_user or message.sender_chat:
+            return False
+        return await is_admin(message.chat.id, message.from_user.id) #проверка прав отправителя
 
-async def mute_user(chat_id: int, user_id: int, minutes: int): #функция мута 
-    until_date = datetime.now() + timedelta(minutes=minutes) #время конца мута
+async def is_admin(chat_id: int, user_id: int) -> bool: #проверка на админа по id группы и юзера
+    try:
+        member = await bot.get_chat_member(chat_id, user_id) #получение статуса юзера
+    except TelegramAPIError:
+        return False #если не удалось проверить права
+
+    return member.status in {"administrator", "creator"} #проверка статуса юзера
+
+async def mute_user(chat_id: int, user_id: int, minutes: int): #функция мута
+    until_date = int(time.time()) + minutes * 60 #время конца мута в секундах
     permissions = ChatPermissions(can_send_messages=False) #формирование пакета прав
     await bot.restrict_chat_member( #отправление команды на ограничение прав
-        chat_id=chat_id,                
+        chat_id=chat_id,
         user_id=user_id,
         permissions=permissions,         #передача id, время окончания мута и запрета прав
-        until_date=until_date 
+        until_date=until_date
     )
 
-@dp.message(CommandStart()) #сработает только если написать /start
-async def cmd_start(message: types.Message): 
-    await message.answer("На месте")
+async def can_answer_private(user_id: int) -> bool: #проверка прав админа для ответа в личке
+    for chat_id in list(admin_groups.get(user_id, ())):
+        if await is_admin(chat_id, user_id):
+            return True
+    return False
 
-@dp.message(Command("help")) #сработает только если написать /help
+@dp.message(CommandStart()) #/start
+async def cmd_start(message: types.Message):
+    if message.chat.type in {"group", "supergroup"}: #если команду написали в группе
+        await message.answer("На месте")
+        return
+
+    if message.chat.type == "private" and await can_answer_private(message.from_user.id):
+        started_admins.add(message.from_user.id) #админ сам запустил бота в личке
+        await message.answer("Я бот для логирования и модерирования чатов. Напиши /help, и я расскажу, что умею.")
+
+@dp.message(Command("help")) #/help
 async def cmd_help(message: types.Message):
-    await message.answer("Я записываю все сообщения из группы")
+    if message.chat.type == "private":
+        user_id = message.from_user.id
+        if user_id not in started_admins or not await can_answer_private(user_id):
+            return
+    elif message.chat.type not in {"group", "supergroup"}:
+        return
+
+    await message.answer(
+        "Я модерирую и логирую сообщения в группах. Проверяю стоп-слова, ссылки и флуд.\n\n"
+        "/start — запустить или проверить бота\n"
+        "/help — покажу, что умею\n\n"
+        "<b>Админские команды</b>\n"
+        "Отправляй команду в ответ на сообщение участника.\n\n"
+        "/warn — выдать предупреждение\n"
+        "/unwarn — снять предупреждение\n"
+        "/mute 5 — заглушить участника на 5 минут. Вместо 5 укажи своё время в минутах\n"
+        "/unmute — снять ограничение\n\n"
+        f"При {config.max_warnings} предупреждениях бот выдаёт мут на {config.warn_mute_time} мин.",
+        parse_mode="HTML"
+    )
 
 async def unmute_user(chat_id: int, user_id: int): #функция анмута
     permissions = ChatPermissions( #создание паката, где все разрешено
@@ -113,52 +155,75 @@ async def unmute_user(chat_id: int, user_id: int): #функция анмута
     )
     await bot.restrict_chat_member(chat_id=chat_id, user_id=user_id, permissions=permissions) #применение это к пользователю
 
-def has_forbidden_links(text: str) -> bool: #функция проверки ссылок на запрещенные
-    urls = re.findall(r'https?://\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}\b\S*', text, re.IGNORECASE) #поиск ссылок в тексте соо
+link_pattern = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://|(?<![@\w.-])(?:[\w-]+\.)+[a-zа-яё]{2,}\b)[^\s<>,;]*",
+    re.IGNORECASE
+) #шаблон поиска ссылок в тексте
 
-    for url in urls: #перебирает найденные ссылки
-        url = url.rstrip(".,!?;:)]}»") #убирает знаки препинания в конце ссылки
 
-        if not url.lower().startswith(("http://", "https://")): #если нет протокола
-            url = "https://" + url #добавление протокола для разбора ссылки
+def has_forbidden_links(text: str, entities=None) -> bool: #проверка ссылок в соо
+    urls = [] #список найденных ссылок
+
+    for entity in entities or []: #перебираем объекты форматирования соо
+        if entity.type == "text_link" and entity.url:
+            urls.append(entity.url) #получение скрытой ссылки
+
+        elif entity.type == "url":
+            urls.append(entity.extract_from(text)) #получение обычной ссылки
+
+    for match in link_pattern.finditer(text): #дополнительный поиск ссылок
+        urls.append(match.group().rstrip(".,!?:)]}»"))
+
+    for url in urls: #перебираем найденные ссылки
+        if "\\" in url or any(c.isspace() for c in url):
+            return True
+
+        if "://" not in url:
+            url = "https://" + url
 
         try:
-            domain = urlparse(url).hostname #получение домена из ссылки
-        except ValueError: #если ссылка некорректная
+            parsed = urlparse(url) #разбор ссылки
+            domain = (parsed.hostname or "").lower().rstrip(".") #получение домена
+            port = parsed.port #получение порта
+
+        except ValueError:
             return True
 
-        if not domain: #если не удалось получить домен
+        if parsed.scheme not in {"http", "https"} or not domain:
             return True
 
-        domain = domain.rstrip(".").lower() #убирает точку в конце и переводит в нижний регистр
+        if parsed.username is not None or port == 0:
+            return True
 
-        is_allowed = any(domain == allowed or domain.endswith("." + allowed) for allowed in config.allowed_domains) #проверка по белому списку
-
-        if not is_allowed: #если домена нет в белом списке
+        if not any(domain == d or domain.endswith("." + d) for d in config.allowed_domains):
             return True
 
     return False #если запрещенных ссылок нет
 
 @dp.message(Command("warn"), IsGroupAdmin()) #/warn
-async def cmd_warn(message: types.Message): 
+async def cmd_warn(message: types.Message):
     if not message.reply_to_message: #проверка на соо ответ
         await message.reply("Ответьте этой командой на сообщение нарушителя")
         return
 
-    args = (message.text or "").split() #разделение соо для нахождения числа 
+    args = (message.text or "").split() #разделение соо для нахождения числа
     try:
         num = int(args[1]) if len(args) > 1 else 1 #получение количества варнов
     except ValueError: #если вместо числа текст
         await message.reply("Укажите количество предупреждений числом")
         return
     target = message.reply_to_message.from_user #записывает юзера, кому выдают warn
+    if not target or message.reply_to_message.sender_chat:
+        await message.reply("Ответьте на сообщение обычного участника")
+        return
+
     key = (message.chat.id, target.id) #id группы и юзера которому выдаем наказание
     admin = message.from_user #записывает кто отправил warn
 
     if target.id == bot.id:
         await message.reply("У бота неуязвимость")
         return
-    
+
     if num > config.max_warnings-1:
             await message.reply(f"Можно выдать максимум {config.max_warnings-1} warn'а")
             return
@@ -169,11 +234,11 @@ async def cmd_warn(message: types.Message):
     if config.max_warnings - user_warnings[key] < num:
         await message.reply(f"Нельзя выдать больше максимума warn'ов\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
         return
-    
-    user_warnings[key] += num
-    warns = user_warnings[key] 
 
-    if warns >= config.max_warnings: 
+    user_warnings[key] += num
+    warns = user_warnings[key]
+
+    if warns >= config.max_warnings:
         await mute_user(message.chat.id, target.id, config.warn_mute_time) #отправление юзера в мут
         user_warnings[key] = 0 #обнуление варнов
         await message.answer(f"{admin.full_name} выдал пользователю {target.full_name} {warns}/{config.max_warnings} предупреждений \nОтправлен в мут на {config.warn_mute_time} мин.") #соо в чат
@@ -184,19 +249,23 @@ async def cmd_warn(message: types.Message):
         file_logger_adm.info(f"{admin.full_name} (@{admin.username}) выдал {target.full_name} (@{target.username}) пред. {warns}/{config.max_warnings}")
 
 @dp.message(Command("unwarn"), IsGroupAdmin()) #/unwarn
-async def cmd_unwarn(message: types.Message): 
+async def cmd_unwarn(message: types.Message):
     if not message.reply_to_message: #проверка на соо ответ
         await message.reply("Ответьте этой командой на сообщение нарушителя")
         return
-    
-    args = (message.text or "").split() #разделение соо для нахождения числа 
+
+    args = (message.text or "").split() #разделение соо для нахождения числа
     try:
         num = int(args[1]) if len(args) > 1 else 1 #получение количества варнов
     except ValueError: #если вместо числа текст
         await message.reply("Укажите количество предупреждений числом")
         return
-    target = message.reply_to_message.from_user #записывает юзера, кому снимают warn 
-    key = (message.chat.id, target.id) 
+
+    target = message.reply_to_message.from_user #записывает юзера, кому снимают warn
+    if not target or message.reply_to_message.sender_chat:
+        await message.reply("Ответьте на сообщение обычного участника")
+        return
+    key = (message.chat.id, target.id)
     admin = message.from_user #записывает кто снял warn
 
     if num > config.max_warnings-1:
@@ -209,7 +278,7 @@ async def cmd_unwarn(message: types.Message):
     if user_warnings[key] < num:
         await message.reply(f"Нельзя снять больше, чем имеет пользователь\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
         return
-    
+
     user_warnings[key] = user_warnings[key] - num #вычитаение варнов
     warns = user_warnings[key]
     await message.answer(f"{admin.full_name} снял {target.full_name} {num} пред. \n{target.full_name} имеет {warns}/{config.max_warnings} предупреждений") #соо в чат
@@ -219,9 +288,9 @@ async def cmd_unwarn(message: types.Message):
 async def cmd_mute(message: types.Message):
     if not message.reply_to_message:
         await message.reply("Ответьте этой командой на сообщение нарушителя")
-        return 
+        return
 
-    args = (message.text or "").split() #разделение соо для нахождения числа 
+    args = (message.text or "").split() #разделение соо для нахождения числа
     try:
         mins = int(args[1]) if len(args) > 1 else config.flood_mute_time #получение времени мута
     except ValueError:
@@ -231,10 +300,24 @@ async def cmd_mute(message: types.Message):
     if mins <= 0 or mins > 527040: #проверка допустимого времени мута
         await message.reply("Укажите время мута от 1 до 527040 минут")
         return
-    
-    admin = message.from_user 
+
+    admin = message.from_user
     target = message.reply_to_message.from_user
-    
+
+    if message.chat.type != "supergroup": #проверка типа группы
+        await message.reply("Мут доступен только в супергруппе")
+        return
+
+    if not target or message.reply_to_message.sender_chat or target.is_bot:
+        await message.reply("Ответьте на сообщение обычного участника")
+        return
+
+    member = await bot.get_chat_member(message.chat.id, target.id)
+
+    if member.status in {"administrator", "creator"}:
+        await message.reply("Нельзя выдать мут админу или владельцу")
+        return
+
     await mute_user(message.chat.id, target.id, mins)
     await message.answer(f"Пользователь {target.full_name} заглушен на {mins} мин.")
     file_logger_adm.info(f"{admin.full_name} (@{admin.username}) заглушил {target.full_name} (@{target.username}) на {mins} мин.")
@@ -244,16 +327,21 @@ async def cmd_unmute(message: types.Message):
     if not message.reply_to_message:
         await message.reply("Ответьте этой командой на сообщение нарушителя")
         return
-    
+
     target = message.reply_to_message.from_user
-    key = (message.chat.id, target.id) 
+
+    if not target or message.reply_to_message.sender_chat:
+        await message.reply("Ответьте на сообщение обычного участника")
+        return
+
+    key = (message.chat.id, target.id)
     admin = message.from_user
 
     if user_warnings[key] >= config.max_warnings:
         user_warnings[key] = 0
-    
+
     await unmute_user(message.chat.id, target.id)
-    await message.answer(f"Пользователь {target.full_name} размучен")      
+    await message.answer(f"Пользователь {target.full_name} размучен")
     file_logger_adm.info(f"{admin.full_name} (@{admin.username}) размутил {target.full_name} (@{target.username})")
 
 @dp.message.outer_middleware() #срабатывает до проверки фильтров
@@ -269,9 +357,11 @@ async def log_group_messages(handler, event: types.Message, data):
         text = event.text or event.caption or "[медиа/стикер/без текста]"
         file_logger.info(f"{author} | '{text}'") #запись соо в лог
 
+        if await moderate_group_messages(event): #проверка соо до выполнения команд
+            return #прекращение обработки при нарушении
+
     return await handler(event, data) #передача соо дальше на обработку
 
-@dp.message(F.chat.type.in_({"group", "supergroup"})) #ловит соо в группах
 async def moderate_group_messages(message: types.Message): #модерация соо
     user = message.from_user #получение отправителя соо
 
@@ -285,6 +375,8 @@ async def moderate_group_messages(message: types.Message): #модерация �
     member = await bot.get_chat_member(message.chat.id, user.id) #получение статуса юзера
 
     if member.status in {"administrator", "creator"}: #если админ или создатель
+        if not message.sender_chat and not user.is_bot:
+            admin_groups[user.id].add(message.chat.id) #запоминаем группу для проверки прав в личке
         return #пропускает модерацию
 
     now = time.time()
@@ -293,16 +385,16 @@ async def moderate_group_messages(message: types.Message): #модерация �
 
     if len(user_message_time[key]) > config.flood_max_messages: #сравнение списка с конфигом
         user_message_time[key].clear() #чистит список
-        await mute_user(message.chat.id, user.id, config.flood_mute_time) 
+        await mute_user(message.chat.id, user.id, config.flood_mute_time)
         await message.answer(f"{user.full_name} слишком много сообщений. Мут на {config.flood_mute_time} мин.")
         file_logger_adm.info(f"{user.full_name} (@{user.username}) заглушен за спам на {config.flood_mute_time} мин.")
-        return
+        return True #обнаружен флуд
 
     lower_text = text.lower()
     if any(word in lower_text for word in sw): #проверяет слова на запретные из переменной
         await message.delete() #удаляет соо
         user_warnings[key] += 1
-        warns = user_warnings[key] #сохраняет текущее число warnов 
+        warns = user_warnings[key] #сохраняет текущее число warnов
         if warns >= config.max_warnings:
             await mute_user(message.chat.id, user.id, config.warn_mute_time)
             user_warnings[key] = 0
@@ -311,12 +403,14 @@ async def moderate_group_messages(message: types.Message): #модерация �
         else:
             await message.answer(f"{user.full_name}, запрещенные слова. \nПредупреждение: {warns}/{config.max_warnings}")
             file_logger_adm.info(f"Бот выдал {user.full_name} (@{user.username}) предупреждение {warns}/{config.max_warnings} за запрещенные слова")
-        return
+        return True
 
-    if has_forbidden_links(text): #проверка на запрещенные ссылки
-        await message.delete() 
+    entities = getattr(message, "entities", None) or getattr(message, "caption_entities", None) #получение данных о ссылках
+
+    if has_forbidden_links(text, entities): #проверка запрещенных ссылок
+        await message.delete()
         await message.answer(f"{user.full_name} запрещенные ссылки.")
-        return
+        return True
 
 async def set_commands():
     user_commands = [
@@ -330,11 +424,11 @@ async def set_commands():
         BotCommand(command="warn", description="число (ответом на соо)"),
         BotCommand(command="unwarn", description="число (ответом на соо)"),
         BotCommand(command="mute", description="время (ответом на соо)"),
-        BotCommand(command="unmute", description="(ответом на соо)")
+        BotCommand(command="unmute", description="(ответом на соо)"),
     ]
     await bot.set_my_commands(admin_commands, scope=BotCommandScopeAllChatAdministrators())
-    
-async def main(): #обновление главной функции 
+
+async def main(): #обновление главной функции
     await set_commands()
     print("Запущен")
     await dp.start_polling(bot) #опрос тг на новые соо
