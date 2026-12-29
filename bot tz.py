@@ -95,15 +95,26 @@ async def is_admin(chat_id: int, user_id: int) -> bool: #проверка на �
 
     return member.status in {"administrator", "creator"} #проверка статуса юзера
 
-async def mute_user(chat_id: int, user_id: int, minutes: int): #функция мута
+async def change_permissions(message: types.Message, user_id: int, permissions: ChatPermissions, until_date=None) -> bool:
+    try:
+        return await bot.restrict_chat_member( #отправляем запрос в тг
+            chat_id=message.chat.id,
+            user_id=user_id,
+            permissions=permissions,
+            until_date=until_date
+        )
+    except TelegramAPIError as error:
+        file_logger_adm.warning(f"Группа {message.chat.id}, юзер {user_id} — {error.message}")
+        if "only in supergroups" in error.message.lower():
+            await message.answer("Telegram разрешает выдавать и снимать мут только в супергруппах.")
+        else:
+            await message.answer("Не удалось подтвердить изменение прав участника. Проверьте права бота и admin.log.")
+        return False #не подтверждаем мут если тг вернул ошибку
+
+async def mute_user(message: types.Message, user_id: int, minutes: int) -> bool: #функция мута
     until_date = int(time.time()) + minutes * 60 #время конца мута в секундах
     permissions = ChatPermissions(can_send_messages=False) #формирование пакета прав
-    await bot.restrict_chat_member( #отправление команды на ограничение прав
-        chat_id=chat_id,
-        user_id=user_id,
-        permissions=permissions,         #передача id, время окончания мута и запрета прав
-        until_date=until_date
-    )
+    return await change_permissions(message, user_id, permissions, until_date)
 
 async def can_answer_private(user_id: int) -> bool: #проверка прав админа для ответа в личке
     for chat_id in list(admin_groups.get(user_id, ())):
@@ -144,7 +155,7 @@ async def cmd_help(message: types.Message):
         parse_mode="HTML"
     )
 
-async def unmute_user(chat_id: int, user_id: int): #функция анмута
+async def unmute_user(message: types.Message, user_id: int) -> bool: #функция анмута
     permissions = ChatPermissions( #создание паката, где все разрешено
         can_send_messages=True,
         can_send_audios=True,
@@ -153,7 +164,7 @@ async def unmute_user(chat_id: int, user_id: int): #функция анмута
         can_send_videos=True,
         can_send_other_messages=True
     )
-    await bot.restrict_chat_member(chat_id=chat_id, user_id=user_id, permissions=permissions) #применение это к пользователю
+    return await change_permissions(message, user_id, permissions)
 
 link_pattern = re.compile(
     r"(?:[a-z][a-z0-9+.-]*://|(?<![@\w.-])(?:[\w-]+\.)+[a-zа-яё]{2,}\b)[^\s<>,;]*",
@@ -239,7 +250,9 @@ async def cmd_warn(message: types.Message):
     warns = user_warnings[key]
 
     if warns >= config.max_warnings:
-        await mute_user(message.chat.id, target.id, config.warn_mute_time) #отправление юзера в мут
+        if not await mute_user(message, target.id, config.warn_mute_time):
+            user_warnings[key] -= num #возвращаем прежнее кол-во варнов если мут не выдан
+            return
         user_warnings[key] = 0 #обнуление варнов
         await message.answer(f"{admin.full_name} выдал пользователю {target.full_name} {warns}/{config.max_warnings} предупреждений \nОтправлен в мут на {config.warn_mute_time} мин.") #соо в чат
         file_logger_adm.info(f"{admin.full_name} (@{admin.username}) выдал {target.full_name} (@{target.username}) {num} предупреждений {warns}/{config.max_warnings} и заглушил на {config.warn_mute_time}") #запись в админский лог
@@ -304,10 +317,6 @@ async def cmd_mute(message: types.Message):
     admin = message.from_user
     target = message.reply_to_message.from_user
 
-    if message.chat.type != "supergroup": #проверка типа группы
-        await message.reply("Мут доступен только в супергруппе")
-        return
-
     if not target or message.reply_to_message.sender_chat or target.is_bot:
         await message.reply("Ответьте на сообщение обычного участника")
         return
@@ -318,7 +327,8 @@ async def cmd_mute(message: types.Message):
         await message.reply("Нельзя выдать мут админу или владельцу")
         return
 
-    await mute_user(message.chat.id, target.id, mins)
+    if not await mute_user(message, target.id, mins):
+        return
     await message.answer(f"Пользователь {target.full_name} заглушен на {mins} мин.")
     file_logger_adm.info(f"{admin.full_name} (@{admin.username}) заглушил {target.full_name} (@{target.username}) на {mins} мин.")
 
@@ -337,10 +347,12 @@ async def cmd_unmute(message: types.Message):
     key = (message.chat.id, target.id)
     admin = message.from_user
 
+    if not await unmute_user(message, target.id):
+        return
+
     if user_warnings[key] >= config.max_warnings:
         user_warnings[key] = 0
 
-    await unmute_user(message.chat.id, target.id)
     await message.answer(f"Пользователь {target.full_name} размучен")
     file_logger_adm.info(f"{admin.full_name} (@{admin.username}) размутил {target.full_name} (@{target.username})")
 
@@ -385,7 +397,8 @@ async def moderate_group_messages(message: types.Message): #модерация �
 
     if len(user_message_time[key]) > config.flood_max_messages: #сравнение списка с конфигом
         user_message_time[key].clear() #чистит список
-        await mute_user(message.chat.id, user.id, config.flood_mute_time)
+        if not await mute_user(message, user.id, config.flood_mute_time):
+            return True
         await message.answer(f"{user.full_name} слишком много сообщений. Мут на {config.flood_mute_time} мин.")
         file_logger_adm.info(f"{user.full_name} (@{user.username}) заглушен за спам на {config.flood_mute_time} мин.")
         return True #обнаружен флуд
@@ -396,7 +409,9 @@ async def moderate_group_messages(message: types.Message): #модерация �
         user_warnings[key] += 1
         warns = user_warnings[key] #сохраняет текущее число warnов
         if warns >= config.max_warnings:
-            await mute_user(message.chat.id, user.id, config.warn_mute_time)
+            if not await mute_user(message, user.id, config.warn_mute_time):
+                user_warnings[key] -= 1 #оставляем возможность повторить мут при следующем нарушении
+                return True
             user_warnings[key] = 0
             await message.answer(f"{user.full_name}, запрещенные слова. \nЛимит предупреждений исчерпан, мут на {config.warn_mute_time} мин.")
             file_logger_adm.info(f"Бот выдал {user.full_name} мут за запрещенные слова на {config.warn_mute_time}")
