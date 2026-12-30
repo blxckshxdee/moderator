@@ -1,6 +1,6 @@
-# Этап 3. Telegram-бот модератор сообщений
+# Этап 4. Telegram-бот модератор сообщений
 
-- Отвечает на /start и /help
+- Отвечает на /start и /help в группе. Через /alerts админ подключает уведомления о рассылках.
 - Записывает время, автора и текст сообщений группы в message.log
 - Удаляет сообщения со словами из stopwords.txt и выдаёт предупреждения. При трёх предупреждениях ограничивает отправку сообщений.
 - За шестое сообщение в течение 10 секунд ограничивает отправку сообщений на 5 минут. Счётчики ведутся отдельно по группам и сбрасываются при перезапуске.
@@ -9,7 +9,7 @@
 
 ## Запуск готового бота на Windows x64
 
-Распакуй всю папку Moderator. Оставь файлы .env, stopwords.txt рядом с Moderator.exe
+Распакуй всю папку Moderator. Оставь папку libs и файлы .env, stopwords.txt рядом с Moderator.exe. Устанавливать Python для готовой сборки не нужно.
 
 1. Добавь бота администратором своей тестовой супергруппы с правами удалять сообщения и ограничивать участников.
 2. Создай или открой файл .env рядом с программой. После знака равно впиши токен от BotFather и сохрани файл.
@@ -23,19 +23,41 @@ bot_token=
 ```
 
 
+Для мута ответь на сообщение обычного участника супергруппы командой /mute 5. Число задаёт время в минутах. Боту нужны права ограничивать участников. Для досрочного снятия мута ответь на сообщение участника командой /unmute.
+
+## Проверка рассылок
+
+В своей тестовой группе отправь /alerts с аккаунта администратора. Перейди по ссылке и нажми «Старт» в личке. Бот проверит права и подтвердит подключение. На группу сохраняется один получатель. После перезапуска подключи уведомления заново.
+
+Бот сравнивает новое сообщение с историей группы за последние 3600 секунд. Требуются три разных автора, включая текущего, и похожесть каждого сообщения на новое строго выше 0.8. Лимиты заданы в config.py. Сообщения администраторов и сообщения, отсеянные прежними правилами, в проверку не входят.
+
+Для проверки отправь один и тот же тестовый текст с трёх обычных аккаунтов. Админ получит пример текста и две кнопки. «Удалить» удаляет сообщения из этой проверки, «Оставить» сохраняет их в группе. Решение записывается в admin.log. Повторное нажатие не удаляет сообщения снова. Проверка действует час. История и незавершённые проверки хранятся в памяти.
+
+## Схема модулей
+
+```text
+bot tz.py (aiogram) → config.py, stopwords.txt
+                    → textcore.pyd (normalize, jaccard) → уведомление админу
+                    → message.log, admin.log
+textcore/bindings.cpp → textcore/textcore.cpp → textcore.pyd
+bench/benchmark.py → find_duplicates на Python и C++
+tests/test_stage4.py → проверки бота без подключения к Telegram
+```
+
 ## Запуск бота из исходников
 
 Открой PowerShell в корне репозитория, где лежат bot tz.py и requirements.txt. Команды ниже рассчитаны на Python 3.12 x64. При первой настройке создай виртуальное окружение и установи зависимости.
 
 ```powershell
 py -3.12 -m venv .venv
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
 
-Настрой группу и .env. Запускай бота командой
+Сначала выполни шаги 1 и 2 из раздела сборки C++ ниже. Модуль .pyd и бот должны использовать одну версию Python. Настрой группу и .env. Из корня проекта запусти бота.
 
 ```powershell
+$env:PYTHONPATH = (Resolve-Path .\build\textcore\Release).Path
 & .\.venv\Scripts\python.exe '.\bot tz.py'
 ```
 
@@ -67,7 +89,7 @@ textcore/
 
 Проект проверен с CMake 4.5.2 и Visual Studio Build Tools 2026. CTest входит в CMake. При первой настройке CMake скачает GoogleTest 1.17.0 с GitHub, поэтому нужен интернет.
 
-Для установки библиотек, необходимых для сборки и тестирования, выполни команду
+requirements-dev.txt включает зависимости бота из requirements.txt, pybind11 для сборки модуля, pytest для тестов и PyInstaller для сборки exe. Если установил их выше, повторять команду не нужно.
 
 ```powershell
 & .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
@@ -107,7 +129,42 @@ ctest --test-dir .\build\textcore -C Release --output-on-failure --no-tests=erro
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
 $env:PYTHONPATH = (Resolve-Path .\build\textcore\Release).Path
 & $python -c "import textcore; print(textcore.__file__)"
-& $python -m pytest -q .\textcore\tests\test_textcore.py
+& $python -m pytest -q .\textcore\tests\test_textcore.py .\tests
 ```
 
-Проверь, что напечатанный путь ведёт к файлу .pyd в build\textcore\Release. Ожидаемый результат pytest — 9 passed. В новом окне PowerShell запускай весь блок целиком, чтобы заново задать пути.
+Проверь, что напечатанный путь ведёт к файлу .pyd в build\textcore\Release. Ожидаемый результат pytest — 22 passed. В новом окне PowerShell запускай весь блок целиком, чтобы заново задать пути.
+
+## Бенчмарк Python и C++
+
+Обе версии find_duplicates используют шинглы из трёх слов, MinHash, LSH, проверку Жаккаром и объединение групп. Порог в бенчмарке равен 0.8 включительно.
+
+Каждый текст состоит из 16 числовых слов. В наборе 90% исходных текстов, 5% точных копий и 5% копий с заменой последнего слова. Программа проверяет совпадение групп между реализациями и с ожидаемыми парами.
+
+```powershell
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+$env:PYTHONPATH = (Resolve-Path .\build\textcore\Release).Path
+& $python .\bench\benchmark.py
+```
+
+Медиана трёх запусков на Windows x64, Python 3.12.0, C++ Release. Генерация данных в замер не входит.
+
+| Текстов | Python, с | C++, с | Ускорение | Групп |
+|---:|---:|---:|---:|---:|
+| 1 000 | 0.2925 | 0.0442 | 6.61x | 100 |
+| 10 000 | 2.4301 | 0.3148 | 7.72x | 1 000 |
+
+## Сборка релиза Windows x64
+
+После сборки библиотеки и тестов выполни команды из корня проекта. Для новой сборки используй свободную папку вывода. В архив попадает пустой шаблон .env. Рабочий токен остаётся в корне проекта.
+
+```powershell
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+$env:PYTHONPATH = (Resolve-Path .\build\textcore\Release).Path
+if (Test-Path .\dist\stage-4\Moderator) { throw "Папка сборки уже занята" }
+& $python -m PyInstaller --distpath .\dist\stage-4 --workpath .\build\stage-4 .\Moderator.spec
+if ($LASTEXITCODE) { throw "Ошибка сборки" }
+if (!(Test-Path .\dist\stage-4\Moderator\libs\textcore*.pyd)) { throw "Не найден textcore" }
+Copy-Item .\stopwords.txt .\dist\stage-4\Moderator\stopwords.txt
+Set-Content .\dist\stage-4\Moderator\.env -Value 'bot_token=' -Encoding ascii
+Compress-Archive -LiteralPath .\dist\stage-4\Moderator -DestinationPath .\dist\Moderator-stage-4-win64.zip
+```
