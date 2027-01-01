@@ -337,7 +337,7 @@ async def send_spam(message: types.Message, spam_ids: list[int], text: str): #о
         if spam_admins.get(chat_id) != admin_id: #если получатель уведомлений изменился
             return
 
-        spam_checks[check_id] = (chat_id, admin_id, spam_ids, time.time()) #сохранение данных проверки
+        spam_checks[check_id] = (chat_id, admin_id, spam_ids, time.time(), message.chat.title) #сохранение данных проверки
 
         await bot.send_message(
             chat_id=admin_id,
@@ -372,7 +372,7 @@ async def spam_decision(callback: types.CallbackQuery):
         await callback.answer("Проверка уже закрыта или устарела")
         return
 
-    chat_id, admin_id, spam_ids, created = check #распаковка данных проверки
+    chat_id, admin_id, spam_ids, created, chat_title = check #распаковка данных проверки
 
     if callback.from_user.id != admin_id: #если кнопку нажал другой юзер
         await callback.answer("Нет доступа")
@@ -416,7 +416,7 @@ async def spam_decision(callback: types.CallbackQuery):
 
     if isinstance(callback.message, types.Message):
         try:
-            await callback.message.edit_text(f"Группа {chat_id}\n{result}")
+            await callback.message.edit_text(f"Группа — {chat_title}\n{result}")
         except TelegramAPIError:
             file_logger_adm.warning(f"Не удалось обновить проверку {check_id}")
 
