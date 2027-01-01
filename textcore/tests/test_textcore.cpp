@@ -176,3 +176,10 @@ TEST(FindDuplicates, ZeroThreshold) {
 TEST(FindDuplicates, InvalidK) {
     EXPECT_THROW(find_duplicates({"кот", "кот"}, 0.8, 0), std::invalid_argument);
 }
+
+TEST(FindDuplicates, OnlyEmoji) {
+    auto groups=find_duplicates({"😀", "😀", "😐", "", "!!!"});
+    ASSERT_EQ(groups.size(), 1u);
+    std::vector<std::size_t> expected={0, 1};
+    EXPECT_EQ(groups[0], expected);
+}

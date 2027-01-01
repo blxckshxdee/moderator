@@ -396,11 +396,10 @@ std::vector<std::vector<std::size_t>> find_duplicates(const std::vector<std::str
     };
 
     for (std::size_t i=0; i<texts.size(); ++i) { //обработка сообщений по одному
-        if (all_shingles[i].empty()) { 
+        const auto normalized = normalize(texts[i]);
+        if (normalized.empty()) {
             continue;
         }
-
-        const auto normalized = normalize(texts[i]);
 
         auto it = seen_texts.find(normalized); //поиск похожего текста 
 
@@ -410,6 +409,9 @@ std::vector<std::vector<std::size_t>> find_duplicates(const std::vector<std::str
             }
 
         seen_texts.emplace(normalized, i);
+        if (all_shingles[i].empty()) {
+            continue; //для соо без слов проверяем только точное совпадение
+        }
 
         std::vector<std::uint64_t> signature(HASH_COUNT, PRIME); //подпись MinHash
 
