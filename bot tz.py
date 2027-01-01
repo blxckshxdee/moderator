@@ -8,7 +8,7 @@ from aiogram import Bot, Dispatcher, types #бот, диспетчер собы�
 from aiogram.filters import CommandStart, Command #фильтры для комманд
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllChatAdministrators #команды для меню бота
 from aiogram.utils.token import TokenValidationError #ошибка формата токена
-from aiogram.exceptions import TelegramUnauthorizedError #ошибка авторизации бота
+from aiogram.exceptions import TelegramAPIError, TelegramMigrateToChat, TelegramUnauthorizedError #ошибка авторизации бота
 
 def show_error(text: str): #функция вывода ошибок в консоль
     print(f"[ОШИБКА] {text}") #вывод текста ошибки
@@ -50,12 +50,46 @@ except TokenValidationError:
 
 dp = Dispatcher() #диспетчер бота
 
-@dp.message(CommandStart()) #сработает только если написать /start
-async def cmd_start(message: types.Message):
-    await message.answer("На месте")
+admin_groups = {} #группы в которых админ отправил /start
+started_admins = set() #админы которые нажали /start в личке
 
-@dp.message(Command("help")) #сработает только если написать /help
+async def is_admin(chat_id: int, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramAPIError:
+        return False
+
+    return member.status in {"administrator", "creator"}
+
+async def can_answer_private(user_id: int) -> bool:
+    for chat_id in list(admin_groups.get(user_id, ())):
+        if await is_admin(chat_id, user_id):
+            return True
+
+    return False
+
+@dp.message(CommandStart()) #/start
+async def cmd_start(message: types.Message):
+    if message.chat.type in {"group", "supergroup"}:
+        if message.from_user and not message.sender_chat:
+            if await is_admin(message.chat.id, message.from_user.id):
+                admin_groups.setdefault(message.from_user.id, set()).add(message.chat.id)
+        await message.answer("На месте")
+        return
+
+    if message.chat.type == "private" and await can_answer_private(message.from_user.id):
+        started_admins.add(message.from_user.id)
+        await message.answer("На месте")
+
+@dp.message(Command("help")) #/help
 async def cmd_help(message: types.Message):
+    if message.chat.type == "private":
+        user_id = message.from_user.id
+        if user_id not in started_admins or not await can_answer_private(user_id):
+            return
+    elif message.chat.type not in {"group", "supergroup"}:
+        return
+
     await message.answer("Я записываю все сообщения из группы")
 
 @dp.message.outer_middleware() #срабатывает до проверки фильтров
@@ -71,7 +105,18 @@ async def log_group_messages(handler, event: types.Message, data):
         text = event.text or event.caption or "[медиа/стикер/без текста]"
         file_logger.info(f"{author} | '{text}'") #запись соо в лог
 
-    return await handler(event, data) #передача соо дальше на обработку
+        if event.migrate_to_chat_id or event.migrate_from_chat_id:
+            return #пропуск служебного соо о смене группы
+
+        try:
+            return await handler(event, data) #передача соо дальше
+        except TelegramMigrateToChat as error:
+            file_logger.info(f"Смена id группы {event.chat.id} → {error.migrate_to_chat_id}")
+        except TelegramAPIError as error:
+            file_logger.warning(f"Ошибка тг в группе {event.chat.id} — {error.message}")
+        return #не выполняем команду повторно после ошибки
+
+    return await handler(event, data)
 
 async def set_commands():
     user_commands = [
