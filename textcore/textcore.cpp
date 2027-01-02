@@ -396,20 +396,24 @@ std::vector<std::vector<std::size_t>> find_duplicates(const std::vector<std::str
     };
 
     for (std::size_t i=0; i<texts.size(); ++i) { //обработка сообщений по одному
-        if (all_shingles[i].empty()) { 
+        const auto normalized=normalize(texts[i]); //нормализация соо
+
+        if (normalized.empty()) {
+            continue; //пропуск пустого текста
+        }
+
+        auto it=seen_texts.find(normalized); //поиск одинакового текста
+
+        if (it!=seen_texts.end()) {
+            unite(i, it->second); //объединение одинаковых соо
             continue;
         }
 
-        const auto normalized = normalize(texts[i]);
+        seen_texts.emplace(normalized, i); //сохранение нового текста
 
-        auto it = seen_texts.find(normalized); //поиск похожего текста 
-
-        if (it != seen_texts.end()) {
-            unite(i, it->second);
-                continue;
-            }
-
-        seen_texts.emplace(normalized, i);
+        if (all_shingles[i].empty()) {
+            continue; //если нет шинглов, пропускаем MinHash
+        }
 
         std::vector<std::uint64_t> signature(HASH_COUNT, PRIME); //подпись MinHash
 

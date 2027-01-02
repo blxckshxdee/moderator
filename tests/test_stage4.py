@@ -76,7 +76,7 @@ def test_buttons(app, action):
         msg.chat = SimpleNamespace(id=-100, title="Тест")
         msg.sender_chat = None
         msg.text = "проверка рассылки"
-        for i in range(1, 5):
+        for i in range(1, 6):
             msg.from_user = SimpleNamespace(id=i)
             msg.message_id = i
             await app.moderate_group_messages(msg)
@@ -98,7 +98,7 @@ def test_buttons(app, action):
         await app.spam_decision(callback)
         await app.spam_decision(callback) #повторное нажатие
         assert not app.spam_checks
-        expected = [call(-100, i) for i in (1, 2, 3)] if action == "delete" else []
+        expected = [call(-100, i) for i in (1, 2, 3, 4, 5)] if action == "delete" else []
         assert app.bot.delete_message.await_args_list == expected
 
     asyncio.run(run())

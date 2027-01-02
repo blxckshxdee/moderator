@@ -16,7 +16,7 @@ from aiogram.utils.token import TokenValidationError #ошибка формат�
 from aiogram.exceptions import TelegramUnauthorizedError #ошибка авторизации бота
 from secrets import token_hex #для создания номера проверки
 from aiogram.filters import CommandObject #для получения аргументов команды
-from aiogram.exceptions import TelegramAPIError #ошибки запросов к тг
+from aiogram.exceptions import TelegramAPIError, TelegramMigrateToChat #ошибки запросов к тг
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup #кнопки под соо
 
 import config 
@@ -97,6 +97,7 @@ dp = Dispatcher() #диспетчер бота
 
 user_message_time = defaultdict(list) #словарь для отслеживания флуда
 user_warnings = defaultdict(int) #словарь для варнов
+warning_locks = defaultdict(asyncio.Lock) #блокировка одновременного изменения варнов
 spam_history = defaultdict(dict) #словарь соо каждой группы
 spam_index = defaultdict(lambda: defaultdict(set)) #поиск соо по шинглам
 spam_queue = defaultdict(deque) #очередь соо для удаления устаревших
@@ -140,16 +141,11 @@ async def mute_user(chat_id: int, user_id: int, minutes: int) -> bool: #функ
     return await change_permissions(chat_id, user_id, permissions, until_date) #изменение прав юзера
 
 async def unmute_user(chat_id: int, user_id: int) -> bool: #функция анмута
-    permissions = ChatPermissions( #формирование пакета прав
-        can_send_messages=True,
-        can_send_audios=True,
-        can_send_documents=True,
-        can_send_photos=True,
-        can_send_videos=True,
-        can_send_other_messages=True
-    )
+    permissions = ChatPermissions(
+        **dict.fromkeys(ChatPermissions.model_fields, True)
+    ) #возвращение всех прав юзеру
 
-    return await change_permissions(chat_id, user_id, permissions) #возвращение прав юзеру
+    return await change_permissions(chat_id, user_id, permissions)
 
 async def can_answer_private(user_id: int) -> bool: #проверка возможности ответа в личке
     for chat_id, admin_id in list(spam_admins.items()): #перебираем группы и админов
@@ -281,6 +277,20 @@ def check_spam(chat_id: int, user_id: int, message_id: int, text: str, now: floa
         index[key].add(message_id)
         candidates.update(index[key])
 
+    for check in spam_checks.values(): #перебираем активные проверки
+        group_id, admin_id, ids, created, _, example = check #распаковка данных проверки
+
+        if group_id != chat_id or spam_admins.get(chat_id) != admin_id:
+            continue #пропуск другой группы или другого получателя
+
+        if now - created >= config.spam_window:
+            continue #пропуск устаревшей проверки
+
+        if textcore.jaccard(text, example) > config.spam_threshold:
+            ids.append(message_id) #добавление нового соо в проверку
+            spam_busy[chat_id].add(message_id) #помечаем соо уже проверяемым
+            return [] #не создаем повторное уведомление
+
     authors = set() #уникальные авторы
     message_ids = [] #id похожих соо
 
@@ -323,10 +333,14 @@ async def send_spam(message: types.Message, spam_ids: list[int], text: str): #о
     report = (
         f"Возможная спам-рассылка\n"
         f"Группа — {message.chat.title} ({chat_id})\n"
-        f"Сообщений — {len(spam_ids)}\n"
+        f"На момент обнаружения — {len(spam_ids)} сообщений\n"
+        "Кнопки учитывают и новые похожие сообщения до закрытия проверки.\n"
         f"Авторов — {len(authors)}\n"
         f"Пример сообщения\n{text[:500]}"
     )
+
+    spam_checks[check_id] = (chat_id, admin_id, spam_ids, time.time(), message.chat.title, text) #сохранение данных проверки
+
 
     sent = False #отправлено ли уведомление
 
@@ -336,8 +350,6 @@ async def send_spam(message: types.Message, spam_ids: list[int], text: str): #о
 
         if spam_admins.get(chat_id) != admin_id: #если получатель уведомлений изменился
             return
-
-        spam_checks[check_id] = (chat_id, admin_id, spam_ids, time.time(), message.chat.title) #сохранение данных проверки
 
         await bot.send_message(
             chat_id=admin_id,
@@ -372,7 +384,7 @@ async def spam_decision(callback: types.CallbackQuery):
         await callback.answer("Проверка уже закрыта или устарела")
         return
 
-    chat_id, admin_id, spam_ids, created, chat_title = check #распаковка данных проверки
+    chat_id, admin_id, spam_ids, created, chat_title, _ = check #распаковка данных проверки
 
     if callback.from_user.id != admin_id: #если кнопку нажал другой юзер
         await callback.answer("Нет доступа")
@@ -432,17 +444,25 @@ async def cmd_warn(message: types.Message):
     except ValueError: #если вместо числа текст
         await message.reply("Укажите количество предупреждений числом")
         return
-    target = message.reply_to_message.from_user #записывает юзера, кому выдают warn
-    if not target or message.reply_to_message.sender_chat:
+    target = message.reply_to_message.from_user #получение нарушителя
+
+    if not target or message.reply_to_message.sender_chat or target.is_bot:
         await message.reply("Ответьте на сообщение обычного участника")
         return
 
-    key = (message.chat.id, target.id) #id группы и юзера которому выдаем наказание
-    admin = message.from_user #записывает кто отправил warn
+    try:
+        member = await bot.get_chat_member(message.chat.id, target.id) #получение статуса юзера
 
-    if target.id == bot.id:
-        await message.reply("У бота неуязвимость")
+    except TelegramAPIError:
+        await message.reply("Не удалось проверить участника")
         return
+
+    if member.status != "member" and not (member.status == "restricted" and member.is_member):
+        await message.reply("Варн можно выдать только обычному участнику группы")
+        return
+
+    key = (message.chat.id, target.id) #id группы и нарушителя
+    admin = message.from_user #кто выдал варн
     
     if num > config.max_warnings-1:
             await message.reply(f"Можно выдать максимум {config.max_warnings-1} warn'а")
@@ -450,26 +470,28 @@ async def cmd_warn(message: types.Message):
     elif num <= 0:
             await message.reply("Нельзя выдать 0 или отрицательное число warn'ов")
             return
-
-    if config.max_warnings - user_warnings[key] < num:
-        await message.reply(f"Нельзя выдать больше максимума warn'ов\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
-        return
     
-    warns = user_warnings[key] + num #расчет нового кол-ва варнов
+    async with warning_locks[key]: #блокировка изменения варнов юзера
 
-    if warns >= config.max_warnings: #проверка достижения лимита
-        if not await mute_user(message.chat.id, target.id, config.warn_mute_time): #если не удалось выдать мут
-            await message.reply("Не удалось выдать мут. Предупреждения остались прежними.")
+        if config.max_warnings - user_warnings[key] < num:
+            await message.reply(f"Нельзя выдать больше максимума warn'ов\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
             return
+        
+        warns = user_warnings[key] + num #расчет нового кол-ва варнов
 
-        user_warnings[key] = 0 #обнуление варнов
-        await message.answer(f"{admin.full_name} выдал пользователю {target.full_name} {warns}/{config.max_warnings} предупреждений \nОтправлен в мут на {config.warn_mute_time} мин.") #соо в чат
-        file_logger_adm.info(f"{admin.full_name} (@{admin.username}) выдал {target.full_name} (@{target.username}) {num} предупреждений {warns}/{config.max_warnings} и заглушил на {config.warn_mute_time}") #запись в админский лог
+        if warns >= config.max_warnings: #проверка достижения лимита
+            if not await mute_user(message.chat.id, target.id, config.warn_mute_time): #если не удалось выдать мут
+                await message.reply("Не удалось выдать мут. Предупреждения остались прежними.")
+                return
 
-    else:
-        user_warnings[key] = warns #сохранение нового кол-ва варнов
-        await message.answer(f"{admin.full_name} выдал пользователю {target.full_name} {num} пред.\n{target.full_name} имеет {warns}/{config.max_warnings} предупреждений")
-        file_logger_adm.info(f"{admin.full_name} (@{admin.username}) выдал {target.full_name} (@{target.username}) пред. {warns}/{config.max_warnings}")
+            user_warnings[key] = 0 #обнуление варнов
+            await message.answer(f"{admin.full_name} выдал пользователю {target.full_name} {warns}/{config.max_warnings} предупреждений \nОтправлен в мут на {config.warn_mute_time} мин.") #соо в чат
+            file_logger_adm.info(f"{admin.full_name} (@{admin.username}) выдал {target.full_name} (@{target.username}) {num} предупреждений {warns}/{config.max_warnings} и заглушил на {config.warn_mute_time}") #запись в админский лог
+
+        else:
+            user_warnings[key] = warns #сохранение нового кол-ва варнов
+            await message.answer(f"{admin.full_name} выдал пользователю {target.full_name} {num} пред.\n{target.full_name} имеет {warns}/{config.max_warnings} предупреждений")
+            file_logger_adm.info(f"{admin.full_name} (@{admin.username}) выдал {target.full_name} (@{target.username}) пред. {warns}/{config.max_warnings}")
 
 @dp.message(Command("unwarn"), IsGroupAdmin()) #/unwarn
 async def cmd_unwarn(message: types.Message): 
@@ -498,14 +520,16 @@ async def cmd_unwarn(message: types.Message):
         await message.reply("Нельзя снять 0 или отрицательное число warn'ов")
         return
 
-    if user_warnings[key] < num:
-        await message.reply(f"Нельзя снять больше, чем имеет пользователь\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
-        return
-    
-    user_warnings[key] = user_warnings[key] - num #вычитаение варнов
-    warns = user_warnings[key]
-    await message.answer(f"{admin.full_name} снял {target.full_name} {num} пред. \n{target.full_name} имеет {warns}/{config.max_warnings} предупреждений") #соо в чат
-    file_logger_adm.info(f"{admin.full_name} (@{admin.username}) снял {target.full_name} (@{target.username}) {num} пред. | {warns}/{config.max_warnings}") #запись в админский лог
+    async with warning_locks[key]: #блокировка изменения варнов юзера
+
+        if user_warnings[key] < num:
+            await message.reply(f"Нельзя снять больше, чем имеет пользователь\nУ {target.full_name} {user_warnings[key]}/{config.max_warnings} пред.")
+            return
+        
+        user_warnings[key] = user_warnings[key] - num #вычитаение варнов
+        warns = user_warnings[key]
+        await message.answer(f"{admin.full_name} снял {target.full_name} {num} пред. \n{target.full_name} имеет {warns}/{config.max_warnings} предупреждений") #соо в чат
+        file_logger_adm.info(f"{admin.full_name} (@{admin.username}) снял {target.full_name} (@{target.username}) {num} пред. | {warns}/{config.max_warnings}") #запись в админский лог
 
 @dp.message(Command("mute"), IsGroupAdmin())
 async def cmd_mute(message: types.Message):
@@ -570,23 +594,49 @@ async def log_group_messages(handler, event: types.Message, data):
     if event.chat.type in {"group", "supergroup"}:
         user = event.from_user #получение отправителя соо
 
-        if user:
+        if event.sender_chat:
+            author = f"{event.sender_chat.title} (ID: {event.sender_chat.id})"
+
+        elif user:
             author = f"{user.full_name} (@{user.username})" if user.username else f"{user.full_name} (ID: {user.id})"
+
         else:
             author = "no author"
 
         text = event.text or event.caption or "[медиа/стикер/без текста]"
         file_logger.info(f"{author} | '{text}'") #запись соо в лог
 
-        if event.migrate_to_chat_id or event.migrate_from_chat_id: #проверка преобразования группы
-            return await handler(event, data) #пропуск модерации служебного соо
+        if event.migrate_to_chat_id or event.migrate_from_chat_id:
+            return #пропуск служебного соо
 
-        if await moderate_group_messages(event): #проверка соо до выполнения команд
-            return #прекращение обработки при нарушении
+        try:
+            if await moderate_group_messages(event):
+                return #прекращение обработки при нарушении
 
-    return await handler(event, data) #передача соо дальше на обработку
+            return await handler(event, data)
+
+        except TelegramMigrateToChat as error:
+            file_logger_adm.info(f"Смена id группы {event.chat.id} → {error.migrate_to_chat_id}")
+            return
+
+    return await handler(event, data)
 
 async def moderate_group_messages(message: types.Message): #модерация соо
+    if message.sender_chat: #если соо отправлено от имени чата
+        if message.sender_chat.id == message.chat.id:
+            return #пропуск анонимного админа группы
+
+        text = message.text or message.caption or ""
+        entities = message.entities or message.caption_entities
+
+        clean_text = textcore.normalize(text) #нормализация соо
+
+        if any(word in clean_text for word in sw) or has_forbidden_links(text, entities):
+            await message.delete() #удаление соо с нарушением
+            return True
+
+        return #каналу не выдаем варны и муты
+    
     user = message.from_user #получение отправителя соо
 
     if not user: #если не удалось получить юзера
@@ -616,22 +666,30 @@ async def moderate_group_messages(message: types.Message): #модерация �
         return True #обнаружен флуд
 
     clean_text = textcore.normalize(text) #нормализация соо через C++
-    if any(word in clean_text for word in sw): #проверка соо на запрещенные слова
-        await message.delete() #удаляет соо
-        warns = user_warnings[key] + 1 #расчет нового кол-ва варнов
+    if any(word in clean_text for word in sw): #проверка запрещенных слов
+        await message.delete() #удаление соо
 
-        if warns >= config.max_warnings: #если достигнут лимит варнов
-            if not await mute_user(message.chat.id, user.id, config.warn_mute_time): #если не удалось выдать мут
-                await message.answer("Сообщение удалено. Не удалось выдать мут.")
-                return True #обнаружено нарушение
+        async with warning_locks[key]: #блокировка изменения варнов
+            warns = user_warnings[key] + 1 #расчет нового кол-ва варнов
 
-            user_warnings[key] = 0 #обнуление варнов
-            await message.answer(f"{user.full_name}, запрещенные слова. \nЛимит предупреждений исчерпан, мут на {config.warn_mute_time} мин.")
-            file_logger_adm.info(f"Бот выдал {user.full_name} мут за запрещенные слова на {config.warn_mute_time}")
-        else:
-            user_warnings[key] = warns #сохранение нового кол-ва варнов
-            await message.answer(f"{user.full_name}, запрещенные слова. \nПредупреждение: {warns}/{config.max_warnings}")
-            file_logger_adm.info(f"Бот выдал {user.full_name} (@{user.username}) предупреждение {warns}/{config.max_warnings} за запрещенные слова")
+            if warns >= config.max_warnings:
+                if not await mute_user(message.chat.id, user.id, config.warn_mute_time):
+                    await message.answer("Сообщение удалено. Не удалось выдать мут.")
+                    return True
+
+                user_warnings[key] = 0 #обнуление варнов
+
+                await message.answer(f"{user.full_name}, запрещенные слова. \nЛимит предупреждений исчерпан, мут на {config.warn_mute_time} мин.")
+
+                file_logger_adm.info(f"Бот выдал {user.full_name} мут за запрещенные слова на {config.warn_mute_time}")
+
+            else:
+                user_warnings[key] = warns #сохранение варнов
+
+                await message.answer(f"{user.full_name}, запрещенные слова. \nПредупреждение: {warns}/{config.max_warnings}")
+
+                file_logger_adm.info(f"Бот выдал {user.full_name} (@{user.username}) предупреждение {warns}/{config.max_warnings} за запрещенные слова")
+
         return True
 
     entities = getattr(message, "entities", None) or getattr(message, "caption_entities", None) #получение данных о ссылках
@@ -644,9 +702,6 @@ async def moderate_group_messages(message: types.Message): #модерация �
     for check_id, check in list(spam_checks.items()): #перебираем все незавершенные проверки
         if now - check[3] >= config.spam_window: #если с момента проверки прошел час
             spam_checks.pop(check_id, None) #удаление устаревшей проверки
-
-    if message.sender_chat: #соо от имени чата не считаем отдельным юзером
-        return
 
     spam_ids = check_spam(message.chat.id, user.id, message.message_id, text, now) #проверка соо на рассылку
 

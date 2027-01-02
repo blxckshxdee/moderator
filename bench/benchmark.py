@@ -73,17 +73,21 @@ def find_duplicates(texts, threshold=0.8, shingle_k=3): #поиск похожи
 
         for start in range(len(words) - k + 1):
             items.add(" ".join(words[start:start + k]))
+            
+        all_items.append(items) #сохранение шинглов
 
-        all_items.append(items)
-
-        if not items:
-            continue
+        if not clean:
+            continue #пропуск пустого текста
 
         if clean in seen:
-            unite(i, seen[clean])
+            unite(i, seen[clean]) #объединение одинаковых текстов
             continue
 
-        seen[clean] = i
+        seen[clean] = i #сохранение нового текста
+
+        if not items:
+            continue #если нет шинглов, пропускаем MinHash
+
         signature = [prime] * 64 #создание подписи MinHash
 
         for item in items:
