@@ -159,11 +159,20 @@ $env:PYTHONPATH = (Resolve-Path .\build\textcore\Release).Path
 ```powershell
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
 $env:PYTHONPATH = (Resolve-Path .\build\textcore\Release).Path
-if (Test-Path .\dist\stage-4\Moderator) { throw "Папка сборки уже занята" }
-& $python -m PyInstaller --distpath .\dist\stage-4 --workpath .\build\stage-4 .\Moderator.spec
-if ($LASTEXITCODE) { throw "Ошибка сборки" }
-if (!(Test-Path .\dist\stage-4\Moderator\libs\textcore*.pyd)) { throw "Не найден textcore" }
-Copy-Item .\stopwords.txt .\dist\stage-4\Moderator\stopwords.txt
-Set-Content .\dist\stage-4\Moderator\.env -Value 'bot_token=' -Encoding ascii
-Compress-Archive -LiteralPath .\dist\stage-4\Moderator -DestinationPath .\dist\Moderator-stage-4-win64.zip
+$version = "stage-4"
+$folder = ".\dist\$version\Moderator"
+$zip = ".\dist\Moderator-$version-win64.zip"
+if ((Test-Path $folder) -or (Test-Path $zip)) {
+    throw "Папка сборки или архив уже существует"
+}
+& $python -m PyInstaller --distpath ".\dist\$version" --workpath ".\build\$version" .\Moderator.spec
+if ($LASTEXITCODE) {
+    throw "Ошибка сборки"
+}
+if (!(Test-Path "$folder\libs\textcore*.pyd")) {
+    throw "Не найден textcore"
+}
+Copy-Item .\stopwords.txt "$folder\stopwords.txt"
+Set-Content "$folder\.env" -Value 'bot_token=' -Encoding ascii
+Compress-Archive -LiteralPath $folder -DestinationPath $zip
 ```
